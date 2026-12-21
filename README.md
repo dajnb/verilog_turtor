@@ -52,12 +52,12 @@ verilog-tutor --trace < request.txt > answer.txt
 
 | 函数 | 内置参考内容 |
 | --- | --- |
-| `search_knowledge(query)` | 6 条知识说明，涵盖赋值、组合逻辑、复位、符号与位宽、饱和运算及握手 |
+| `search_knowledge(query)` | 200 张教学卡，覆盖 11 个分类，含原理、例子和易错点 |
 | `search_rtl(query)` | 4 个实现片段，涵盖寄存器、饱和累加、计数器及握手缓冲 |
 
 两个工具的返回项都只含 `title` 和 `content`，供模型参考。RTL 最多两条，教学内容最多三条。接入外部 RTL 库后，外部记录替代上表中的 4 个内置片段。
 
-## 第二阶段 P0 · 本地混合检索
+## 本地混合检索
 
 基础安装即可离线进行关键词检索。以下命令均在项目根目录执行，`verilog-tutor-rag` 不读取对话历史，无需 API 密钥，也不调用生成模型。
 
@@ -80,7 +80,7 @@ python -m pip install -e '.[rag]'
 verilog-tutor-rag init
 ```
 
-初始化在 `data/tutor-qdrant/` 中创建独立的 RTL 和教学集合，不打开原工程的 Qdrant 目录。示例配置对应 500 条 RTL（125 个行为，每个行为 4 种复位版本）和已有 6 张教学卡。未设置外部数据路径时对 4 个内置片段建库。RTL 每个行为只编码一次，向量化文本来自标题和标签，包含主题和模式名，同组共用向量，源码留在本地源文件中。教学卡同时编码正文。
+初始化在 `data/tutor-qdrant/` 中创建独立的 RTL 和教学集合，不打开原工程的 Qdrant 目录。示例配置对应 500 条 RTL（125 个行为，每个行为 4 种复位版本）和 200 张教学卡。未设置外部数据路径时对 4 个内置片段建库。RTL 每个行为只编码一次，向量化文本来自标题和标签，包含主题和模式名，同组共用向量，源码留在本地源文件中。教学卡同时编码正文。
 
 命令会输出集合名、点数、文档数、维度和 `reused`。集合名包含数据及权重指纹。内容变化后重新执行初始化，新集合与旧集合分开保存。Qdrant Local 有文件锁，请避免多个进程同时使用同一目录。
 
@@ -100,6 +100,46 @@ verilog-tutor-rag search knowledge "NBA" --mode hybrid
 [检索层](verilog_tutor/retrieval.py) 先按时钟沿、复位条件和符号标签过滤 RTL，每个行为只选一个兼容版本。当前外部库面向带复位的时序模块，明确请求纯组合或无复位时返回空列表。没有给出复位约束时按数据源顺序选取，参考实现的复位方式不代表用户要求。
 
 BM25Plus 使用中文双字切分、英文词和运算符，优先匹配显式主题。[向量层](verilog_tutor/vectors.py) 在相同候选集上计算余弦相似度。两路各取前 10 项，稀疏分按本次最高分归一化，仅向量命中时要求相似度至少 0.50。RTL 的稀疏与向量权重为 65% 和 35%，教学库为 40% 和 60%。分数只用于本次排序。独立检索命令会额外显示 ID、后端和分数，方便排查。
+
+## 教学知识库与单轮检索预算
+
+[教学卡目录](verilog_tutor/cards) 随 Python 包安装。共 152 张基础卡、48 张进阶卡。每条 JSONL 包含稳定 ID、类别、标题、标签、难度、概念、示例、易错点和来源。标注 IEEE 1364-2005 的条目提供相关章节线索，正文和例子为教学归纳。设计实践类使用原创示例。代码片段只说明局部行为，默认采用经典 Verilog 语义。
+
+| 分类 | 张数 | 关注点 |
+| --- | ---: | --- |
+| [基础语法](verilog_tutor/cards/syntax.jsonl) | 20 | 接口、实例、展开与作用域 |
+| [数据类型](verilog_tutor/cards/types.jsonl) | 15 | 网络、四态、补码、数组 |
+| [运算符](verilog_tutor/cards/ops.jsonl) | 15 | 比较、归约、移位、表达式位宽 |
+| [赋值语义](verilog_tutor/cards/assign.jsonl) | 15 | 阻塞与非阻塞、事件调度 |
+| [组合逻辑](verilog_tutor/cards/comb.jsonl) | 20 | 选择、完整赋值与毛刺 |
+| [时序逻辑](verilog_tutor/cards/seq.jsonl) | 20 | 复位、时序约束、跨域和流水线 |
+| [状态机](verilog_tutor/cards/fsm.jsonl) | 15 | 状态编码、转移、输出延迟 |
+| [数字电路基础](verilog_tutor/cards/digital.jsonl) | 20 | 算术、编解码、校验与定点数 |
+| [常见模块](verilog_tutor/cards/blocks.jsonl) | 20 | FIFO、UART、SPI、PWM 等 |
+| [常见错误](verilog_tutor/cards/debug.jsonl) | 25 | 诊断、边界和竞争 |
+| [设计规范](verilog_tutor/cards/style.jsonl) | 15 | 接口约定、参数约束和自检 |
+
+从旧版升级请重新安装项目。启用混合检索时运行一次 `verilog-tutor-rag init` 更新教学索引。仅使用关键词检索时无需权重、数据库或生成服务。
+
+### 预览工具实际返回的内容
+
+```bash
+TUTOR_RAG_TOKEN_BUDGET=250 verilog-tutor-rag search knowledge "NBA" --mode sparse --preview
+```
+
+普通 `search` 输出原始排名。`--preview` 走一次与 Agent 相同的预算筛选，标准输出为筛选后的内容，标准错误为一行 JSON 事件。每次预览独立计算额度，不会向生成服务发请求。
+
+- 在 `.env` 中设置 `TUTOR_RAG_TOKEN_BUDGET`，默认 2000，设为 0 时不向模型提供工具。每次用户输入重置额度，在同一轮所有工具调用间共享。
+- 依次考虑候选项。已注入的同库同 ID 不再重复。放不下的整条跳过并继续尝试较短的条目。即使同一批请求中途耗尽预算，仍为每个调用返回对应 ID。
+- 对实际注入的非空检索结果按紧凑 JSON 估算，连续英文、数字和下划线每三字符向上取整计一个单位，其他字符逐个计数。预算不涵盖历史、提示、工具协议、空结果、报错、后续重复传输或模型输出。真实分词可能不同，实际请求用量以服务端 usage 为准。
+
+### 检索日志
+
+`verilog-tutor --trace` 会在标准错误中显示检索事件和单独的模型累计用量。默认不写文件。若需保存检索事件，在本地 `.env` 加入 `TUTOR_RAG_LOG=data/logs/retrieval.jsonl`，对话工具调用和离线预览都会向该文件追加 JSON 行。请使用专用日志路径。
+
+- `turn` 与 `call` 标识轮次及调用序号。`mode` 和 `backend` 区分请求模式与实际后端，自动降级时可见 `fallback`。
+- `returned` 是排名后的候选数，`selected` 是实际注入数。`hits` 记录 ID、稀疏分、向量分、综合分和去留原因（`selected`、`duplicate` 或 `budget`）。
+- `estimated_tokens` 记录此次新增估算量，`used`、`remaining` 和 `budget` 记录整轮用量与上限。`elapsed_ms` 记录耗时。日志不写查询原文、工具参数、卡片正文、RTL 代码或密钥。
 
 ### 离线检查
 

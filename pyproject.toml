@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verilog-tutor"
-version = "0.2.0"
+version = "0.3.0"
 description = "A lightweight Verilog tutor with a handwritten DeepSeek tool loop"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,3 +19,6 @@ verilog-tutor-rag = "verilog_tutor.rag_cli:main"
 
 [tool.setuptools]
 packages = ["verilog_tutor"]
+
+[tool.setuptools.package-data]
+verilog_tutor = ["cards/*.jsonl"]

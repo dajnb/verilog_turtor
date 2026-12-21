@@ -2,11 +2,14 @@
 
 import argparse
 import json
+import os
+import sys
 
 from dotenv import load_dotenv
 
 from . import vectors
-from .tools import get_corpus, retrieve
+from .context import RetrievalTurn, configured_budget
+from .tools import dispatch, get_corpus, retrieve
 
 
 def main() -> int:
@@ -17,6 +20,11 @@ def main() -> int:
     search.add_argument("kind", choices=["rtl", "knowledge"])
     search.add_argument("query")
     search.add_argument("--mode", choices=["auto", "sparse", "hybrid"])
+    search.add_argument(
+        "--preview",
+        action="store_true",
+        help="预览预算筛选后的工具返回值，检索日志输出至标准错误",
+    )
     args = parser.parse_args()
     load_dotenv(".env")
     try:
@@ -28,6 +36,17 @@ def main() -> int:
                     ),
                     flush=True,
                 )
+        elif args.preview:
+            if args.mode:
+                os.environ["TUTOR_RAG_MODE"] = args.mode
+            turn = RetrievalTurn(
+                configured_budget(), lambda line: print(line, file=sys.stderr)
+            )
+            result = dispatch(
+                "search_" + args.kind, json.dumps({"query": args.query}), turn=turn
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return int("error" in result)
         else:
             print(
                 json.dumps(

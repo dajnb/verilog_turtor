@@ -79,7 +79,7 @@ def main() -> int:
         "request", nargs="?", help="单次请求，省略时进入对话或读取标准输入"
     )
     parser.add_argument(
-        "--trace", action="store_true", help="向标准错误输出工具调用和 token 用量"
+        "--trace", action="store_true", help="向标准错误输出检索日志、预算和模型用量"
     )
     args = parser.parse_args()
     try:

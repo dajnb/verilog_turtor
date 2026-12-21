@@ -35,6 +35,53 @@ class Reference:
         return " ".join(fields)
 
 
+def read_cards() -> list[Reference]:
+    refs = []
+    seen = set()
+    for path in sorted(Path(__file__).with_name("cards").glob("*.jsonl")):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            try:
+                card = json.loads(line)
+                uid = card["id"]
+                fields = (
+                    "title",
+                    "category",
+                    "source",
+                    "concept",
+                    "example",
+                    "pitfall",
+                )
+                if not all(
+                    isinstance(card[k], str) and card[k].strip() for k in fields
+                ):
+                    raise ValueError
+                if (
+                    not isinstance(uid, str)
+                    or not uid.startswith(path.stem + ".")
+                    or uid in seen
+                ):
+                    raise ValueError
+                if card["level"] not in ("基础", "进阶"):
+                    raise ValueError
+                tags = card["tags"]
+                if (
+                    not isinstance(tags, list)
+                    or not tags
+                    or not all(isinstance(t, str) and t.strip() for t in tags)
+                ):
+                    raise ValueError
+                seen.add(uid)
+                content = f"{card['concept']}\n例如，{card['example']}\n注意，{card['pitfall']}"
+                refs.append(Reference(uid, card["title"], content, tuple(tags), uid))
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ValueError(
+                    f"{path.name} 第 {number} 行知识卡格式错误或 ID 重复"
+                ) from exc
+    if not refs:
+        raise ValueError("缺少教学知识卡")
+    return refs
+
+
 def read_rtl(path: Path) -> list[Reference]:
     refs = []
     seen = set()
@@ -88,7 +135,8 @@ def read_rtl(path: Path) -> list[Reference]:
 def terms(text: str) -> list[str]:
     tokens = []
     for word in re.findall(
-        r"[a-z0-9]+|[一-鿿]+|>>>|<<<|<=|>=|==|!=|&&|\|\||=", text.casefold()
+        r"[a-z0-9]+|[一-鿿]+|>>>|<<<|>>|<<|===|!==|<=|>=|==|!=|&&|\|\||=",
+        text.casefold(),
     ):
         if "一" <= word[0] <= "鿿":
             tokens.extend(word[i : i + 2] for i in range(len(word) - 1))
@@ -180,10 +228,14 @@ class Corpus:
                     break
         return selected
 
-    def search(self, query: str, mode: str = "auto") -> list[dict]:
+    def search(
+        self, query: str, mode: str = "auto", *, stats: dict | None = None
+    ) -> list[dict]:
         if mode not in {"auto", "sparse", "hybrid"}:
             raise ValueError("TUTOR_RAG_MODE 应为 auto、sparse 或 hybrid")
+        stats = stats if stats is not None else {}
         candidates = self.eligible(query)
+        stats.update(mode=mode, backend="none", candidates=len(candidates))
         if not candidates or not query.strip():
             return []
         keywords = query
@@ -201,6 +253,15 @@ class Corpus:
                 candidates = exact
                 keywords = topic
         scores = self.bm25.get_scores(terms(keywords))
+        if self.kind == "knowledge":
+            # A keyword in a title or curated tag is stronger than a passing example.
+            key = keywords.strip().casefold()
+            bonus = max(scores) or 1.0
+            for i, ref in enumerate(self.refs):
+                if key == ref.title.casefold():
+                    scores[i] += 2 * bonus
+                elif key in ref.tags or (len(key) >= 2 and key in ref.title.casefold()):
+                    scores[i] += bonus
         # Rank explicit topic matches above unrelated matches on a modifier.
         if topics:
             bonus = max(scores)
@@ -215,15 +276,22 @@ class Corpus:
             if scores[candidates[i]] > 0
         }
 
+        stats.update(candidates=len(candidates), sparse_hits=len(sparse), dense_hits=0)
         dense = None
         if mode != "sparse":
             try:
                 dense = vectors.query(self, query, list(candidates))
             except vectors.IndexUnavailable as exc:
+                stats["fallback"] = (
+                    "index_unavailable" if os.getenv("TUTOR_BGE_DIR") else "no_encoder"
+                )
                 if mode == "hybrid":
                     raise
                 if os.getenv("TUTOR_BGE_DIR"):
                     warnings.warn(f"{exc}，已回退至 BM25。", RuntimeWarning)
+        stats.update(
+            backend="sparse" if dense is None else "hybrid", dense_hits=len(dense or {})
+        )
         weight = 0.65 if self.kind == "rtl" else 0.4
         hits = []
         for i in candidates:
@@ -242,6 +310,10 @@ class Corpus:
                     "content": ref.content,
                     "backend": "sparse" if dense is None else "hybrid",
                     "score": round(score, 4),
+                    "sparse_score": round(lexical, 4),
+                    "dense_score": round(semantic, 4)
+                    if dense is not None and i in dense
+                    else None,
                 }
             )
         hits.sort(key=lambda h: -h["score"])
@@ -250,6 +322,8 @@ class Corpus:
 
 @lru_cache(maxsize=4)
 def _load(kind, entries, path, stamp):
+    if kind == "knowledge":
+        return Corpus(kind, read_cards())
     if path:
         return Corpus(kind, read_rtl(path))
     refs = []
