@@ -8,3 +8,7 @@ build/
 dist/
 .ruff_cache/
 .pytest_cache/
+data/
+models/
+*.jsonl
+*.onnx*

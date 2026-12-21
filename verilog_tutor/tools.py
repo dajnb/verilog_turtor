@@ -1,11 +1,11 @@
 """Read-only local references and the Function Calling boundary."""
 
 import json
-import re
+import os
 from collections.abc import Callable
 
-# Each entry contains a topic, search aliases and a short reference.
-Entry = tuple[str, tuple[str, ...], str]
+from .retrieval import Corpus, Entry, corpus
+from .vectors import IndexUnavailable
 
 KNOWLEDGE: list[Entry] = [
     (
@@ -96,29 +96,29 @@ end""",
 ]
 
 
-def _search(entries: list[Entry], query: str) -> list[dict[str, str]]:
-    text = query.casefold()
-    words = set(re.findall(r"[a-z0-9]+", text))
-    hits = []
-    for title, aliases, content in entries:
-        score = sum(
-            term in words if term.isascii() and term.isalnum() else term in text
-            for term in aliases
-        )
-        if score:
-            hits.append((score, {"title": title, "content": content}))
-    hits.sort(key=lambda item: item[0], reverse=True)
-    return [item for _, item in hits[:2]]
+def get_corpus(kind: str) -> Corpus:
+    return corpus(kind, {"rtl": RTL, "knowledge": KNOWLEDGE}[kind])
+
+
+def retrieve(kind: str, query: str, mode: str | None = None) -> list[dict]:
+    return get_corpus(kind).search(query, mode or os.getenv("TUTOR_RAG_MODE", "auto"))
+
+
+def _search(kind: str, query: str) -> list[dict[str, str]]:
+    return [
+        {"title": hit["title"], "content": hit["content"]}
+        for hit in retrieve(kind, query)
+    ]
 
 
 def search_knowledge(query: str) -> list[dict[str, str]]:
     """按中英文关键词查找 Verilog 概念、语法和常见错误。"""
-    return _search(KNOWLEDGE, query)
+    return _search("knowledge", query)
 
 
 def search_rtl(query: str) -> list[dict[str, str]]:
-    """按中英文关键词查找可供生成或修改代码时参考的 RTL 片段。"""
-    return _search(RTL, query)
+    """查找 RTL 片段，查询中保留用户明确指定的符号、时钟沿和复位条件。"""
+    return _search("rtl", query)
 
 
 REGISTRY: dict[str, Callable] = {
@@ -160,4 +160,7 @@ def dispatch(name: str, arguments: str) -> dict:
     query = args["query"]
     if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
         return {"error": "query 应为 1 到 200 个字符的关键词。"}
-    return {"results": REGISTRY[name](query.strip())}
+    try:
+        return {"results": REGISTRY[name](query.strip())}
+    except (IndexUnavailable, OSError, ValueError):
+        return {"error": "本地检索不可用，请根据已有信息回答。"}
