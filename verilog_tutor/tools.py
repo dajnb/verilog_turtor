@@ -134,6 +134,7 @@ def _dispatch(name, arguments, turn, event):
     query = args["query"]
     if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
         return {"error": "query 应为 1 到 200 个字符的关键词。"}
+    event["query"] = query.strip()
     try:
         if not turn.available:
             event["status"] = "budget_exhausted"

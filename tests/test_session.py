@@ -1,5 +1,6 @@
 """Local recovery, version selection and UI checks. All completions are simulated."""
 
+import json
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
@@ -34,6 +35,29 @@ def reply(text):
 
 
 class SessionTests(unittest.TestCase):
+    def test_legacy_session_and_run_window(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(Session, "path", Path(tmp) / "lesson.json"),
+        ):
+            Session.path.write_text(
+                json.dumps({"history": [["old", "ok"]], "versions": [], "current": 0})
+            )
+            session = Session.load("lesson")
+            self.assertEqual(session.runs, [None])
+            for i in range(7):
+                session.remember(
+                    str(i), FIRST if i == 0 else SECOND, [{"model": str(i)}]
+                )
+            restored = Session.load("lesson")
+            self.assertEqual(len(restored.runs), 6)
+            self.assertEqual(
+                [run[0]["model"] for run in restored.runs],
+                [q for q, _ in restored.history],
+            )
+            restored.use(1)
+            self.assertEqual(Session.load("lesson").runs, [])
+
     def test_saved_notebook(self):
         with (
             TemporaryDirectory() as tmp,

@@ -37,7 +37,7 @@ class RetrievalTurn:
         self.trace = trace or (lambda _: None)
         self.turn_id = uuid4().hex
         self.path = os.getenv("TUTOR_RAG_LOG")
-        self.calls = 0
+        self.events: list[dict] = []
 
     @property
     def available(self) -> bool:
@@ -65,6 +65,8 @@ class RetrievalTurn:
             event["hits"].append(
                 {
                     "id": hit["id"],
+                    "title": hit["title"],
+                    "content": hit["content"] if reason == "selected" else None,
                     "score": hit["score"],
                     "decision": reason,
                     "sparse": hit.get("sparse_score"),
@@ -76,18 +78,25 @@ class RetrievalTurn:
         return chosen
 
     def record(self, event: dict, start: float) -> None:
-        self.calls += 1
         event.update(
             time=datetime.now(UTC).isoformat(),
             turn=self.turn_id,
-            call=self.calls,
+            call=len(self.events) + 1,
             elapsed_ms=round((time.perf_counter() - start) * 1000, 2),
             returned=len(event["hits"]),
             used=self.used,
             budget=self.limit,
             remaining=self.limit - self.used,
         )
-        line = serialize(event)
+        self.events.append(event)
+        # Only the local session gets the query and references. CLI / JSONL
+        # diagnostics retain their metadata-only format.
+        public = {k: v for k, v in event.items() if k not in ("query", "hits")}
+        public["hits"] = [
+            {k: hit[k] for k in ("id", "score", "decision", "sparse", "dense")}
+            for hit in event["hits"]
+        ]
+        line = serialize(public)
         self.trace(line)
         if self.path:
             try:

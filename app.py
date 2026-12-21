@@ -20,7 +20,9 @@ def sidebar(session: Session):
                 st.rerun()
             except SessionError as exc:
                 st.error(str(exc))
-    st.caption("命名会话自动保存在本机。切换前请下载需要的临时代码。")
+    st.caption(
+        "命名会话会在本机保存对话和执行流程（含检索词和选用的片段）。切换前请下载需要的临时代码。"
+    )
     if session.current:
         st.divider()
         st.subheader(f"当前代码 · V{session.current}")
@@ -47,6 +49,101 @@ def sidebar(session: Session):
                     st.error(str(exc))
 
 
+TOOL_NAMES = {"search_knowledge": "教学知识库", "search_rtl": "RTL 代码库"}
+TOOL_STATUS = {
+    "ok": "检索完成",
+    "empty": "没有匹配结果",
+    "omitted": "全部候选已跳过",
+    "unavailable": "知识库不可用",
+    "budget_exhausted": "检索预算已用完",
+    "invalid_arguments": "工具名或参数无效",
+}
+DECISIONS = {
+    "selected": "已发送给模型",
+    "duplicate": "重复，已跳过",
+    "budget": "超出预算，已跳过",
+}
+
+
+def show_tool(tool):
+    name = tool["tool"]
+    backend = {"hybrid": "BM25 + 向量", "sparse": "BM25"}.get(tool.get("backend"))
+    with st.container(border=True):
+        st.markdown(f"**{TOOL_NAMES.get(name, '未知工具')}** · `{name}`")
+        if tool.get("query"):
+            st.text(f"检索词 · {tool['query']}")
+        status = [TOOL_STATUS[tool["status"]]]
+        if backend:
+            status.append(backend)
+        status.extend(
+            [
+                f"命中 {len(tool['hits'])} 条，选用 {tool['selected']} 条",
+                f"{tool['elapsed_ms']:g} ms",
+            ]
+        )
+        st.caption(" · ".join(status))
+        for hit in tool["hits"]:
+            st.text(hit["title"])
+            st.caption(
+                f"{hit['id']} · 得分 {hit['score']:.4f} · {DECISIONS[hit['decision']]}"
+            )
+            if hit["content"]:
+                if name == "search_rtl":
+                    st.code(hit["content"], language="verilog")
+                else:
+                    st.text(hit["content"])
+        if tool["estimated_tokens"]:
+            st.caption(
+                f"本次检索结果约 {tool['estimated_tokens']} Token · 本轮检索预算已用 {tool['used']} / {tool['budget']}（估算，不另计入总量）"
+            )
+
+
+def show_run(steps):
+    if not steps:
+        st.caption("此条历史回答未记录执行流程。")
+        return
+    calls = sum(len(step["tools"]) for step in steps)
+    tools = f"{calls} 次工具调用" if calls else "未调用工具"
+    usage = [step["usage"] for step in steps if step["usage"]]
+    total = sum(u["total"] for u in usage)
+    tokens = f"{total:,} Token" if usage else "Token 未返回"
+    if usage and len(usage) < len(steps):
+        tokens += "（部分）"
+    with st.expander(
+        f"Agent 执行流程 · {len(steps)} 次模型请求 · {tools} · {tokens}", expanded=False
+    ):
+        if usage:
+            for col, label, key in zip(
+                st.columns(3), ["输入", "输出", "总计"], ["input", "output", "total"]
+            ):
+                col.metric(f"{label} Token", f"{sum(u[key] for u in usage):,}")
+        if len(usage) < len(steps):
+            st.caption(
+                f"仅 {len(usage)} / {len(steps)} 次请求返回用量，缺失的请求未计入。"
+            )
+        for i, step in enumerate(steps, 1):
+            action = {
+                "tool_calls": "请求调用工具",
+                "stop": "返回回答",
+                "length": "输出被截断",
+                "error": "请求失败",
+            }.get(step["finish"], "请求中止")
+            st.markdown(f"**第 {i} 次请求 · {action}**")
+            u = step["usage"]
+            counts = (
+                f"输入 {u['input']:,} · 输出 {u['output']:,} · 合计 {u['total']:,} Token"
+                if u
+                else "Token 用量未返回"
+            )
+            st.caption(
+                f"{step['model']} · {step['elapsed_ms'] / 1000:.2f} s · {counts}"
+            )
+            for tool in step["tools"]:
+                show_tool(tool)
+        if not calls:
+            st.caption("本轮未调用工具，未检索知识库。")
+
+
 def chat(session: Session):
     st.caption("保留最近 6 轮对话 · 生成代码未经仿真或综合验证")
     if not session.history:
@@ -55,7 +152,7 @@ def chat(session: Session):
         else:
             st.subheader("今天想学什么？")
             st.write("输入设计需求，或粘贴一段 Verilog 代码并说明想了解的部分。")
-    for request, answer in session.history:
+    for (request, answer), steps in zip(session.history, session.runs, strict=True):
         with st.chat_message("user"):
             st.text(request)
         with st.chat_message("assistant"):
@@ -63,7 +160,12 @@ def chat(session: Session):
                 st.code(answer, language="verilog")
             else:
                 st.markdown(answer)
+            try:
+                show_run(steps)
+            except (KeyError, TypeError, ValueError):
+                st.caption("本轮执行记录格式异常，无法展示。")
     if text := st.chat_input("输入需求或粘贴代码，Shift + Enter 换行"):
+        tutor = None
         try:
             with st.spinner("正在回答…"):
                 tutor = build_tutor(False, session)
@@ -74,6 +176,8 @@ def chat(session: Session):
             st.error(str(exc))
         except OpenAIError:
             st.error("模型请求失败，请检查网络、配置或余额。")
+        if tutor and tutor.steps:
+            show_run(tutor.steps)
         st.text_area("未发送成功的输入，可复制后重试", text, disabled=True)
 
 
@@ -82,6 +186,9 @@ def main():
     if "lesson" not in st.session_state:
         st.session_state.lesson = Session()
     session = st.session_state.lesson
+    if not isinstance(session, Session):
+        # Upgrade open tabs after Streamlit reloads the application.
+        session = st.session_state.lesson = Session(**vars(session))
     with st.sidebar:
         sidebar(session)
     st.title("Verilog 课堂助手")

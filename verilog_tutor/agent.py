@@ -1,6 +1,7 @@
 """A turn consists of model decisions, optional tool calls and one final answer."""
 
 from collections.abc import Callable
+from time import perf_counter
 
 from openai import OpenAI
 
@@ -54,6 +55,7 @@ class Tutor:
         self.model = model
         self.trace = trace or (lambda _: None)
         self.session = session or Session()
+        self.steps: list[dict] = []
 
     def clear(self) -> None:
         self.session.clear()
@@ -91,6 +93,7 @@ class Tutor:
         return [system, *history, user], reserved
 
     def ask(self, text: str) -> str:
+        self.steps = []
         if not text.strip():
             raise TurnError("输入不能为空。")
         try:
@@ -113,19 +116,39 @@ class Tutor:
                 raise TurnError("本轮工具消息超出上下文预算，请缩短输入。")
             if options and used + estimate_tokens(serialize(options)) > INPUT_BUDGET:
                 options = {}
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=0.2,
-                extra_body={"thinking": {"type": "disabled"}},
-                **options,
-            )
+            # Keep observations separate from messages sent to the model.
+            request = {
+                "model": self.model,
+                "finish": "error",
+                "usage": None,
+                "tools": [],
+            }
+            self.steps.append(request)
+            started = perf_counter()
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=0.2,
+                    extra_body={"thinking": {"type": "disabled"}},
+                    **options,
+                )
+            finally:
+                request["elapsed_ms"] = round((perf_counter() - started) * 1000)
             if response.usage:
+                request["usage"] = {
+                    "input": response.usage.prompt_tokens,
+                    "output": response.usage.completion_tokens,
+                    "total": response.usage.total_tokens,
+                }
                 total_tokens += response.usage.total_tokens
                 self.trace(f"第 {step} 次请求，本轮累计 {total_tokens} tokens")
             if not response.choices:
                 raise TurnError("模型没有返回候选结果。")
             choice = response.choices[0]
+            request.update(
+                model=response.model or self.model, finish=choice.finish_reason
+            )
             reply = choice.message
             if choice.finish_reason == "length":
                 raise TurnError("模型输出被截断，请缩短输入或分步提问。")
@@ -133,7 +156,7 @@ class Tutor:
                 answer = _plain_answer(reply.content)
                 if not answer:
                     raise TurnError("模型回复为空。")
-                self.session.remember(text, answer)
+                self.session.remember(text, answer, self.steps)
                 return answer
 
             calls = reply.tool_calls or []
@@ -154,6 +177,7 @@ class Tutor:
             for call in calls:
                 fn = call.function
                 result = dispatch(fn.name, fn.arguments, turn=turn)
+                request["tools"].append(turn.events[-1])
                 messages.append(
                     {
                         "role": "tool",

@@ -4,9 +4,10 @@ import json
 import os
 import unittest
 from collections import Counter
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from openai.types.chat import ChatCompletion
 
@@ -20,7 +21,7 @@ from verilog_tutor.context import (
 from verilog_tutor.tools import dispatch, get_corpus
 
 
-def response(calls=()):
+def response(calls=(), usage=None):
     message = {"role": "assistant", "content": None if calls else "ok"}
     if calls:
         message["tool_calls"] = [
@@ -37,6 +38,7 @@ def response(calls=()):
             "object": "chat.completion",
             "created": 0,
             "model": "offline",
+            "usage": usage,
             "choices": [
                 {
                     "index": 0,
@@ -143,6 +145,52 @@ class CardContextTests(unittest.TestCase):
             [json.loads(m["content"]) for m in messages], [expected, {"results": []}]
         )
         self.assertEqual(json.loads(trace[-1])["remaining"], 0)
+        first, second = tutor.session.runs
+        self.assertEqual(
+            [t["status"] for t in first[0]["tools"]], ["ok", "budget_exhausted"]
+        )
+        self.assertEqual(second[0]["tools"], [])
+        self.assertNotIn("reset", str(create.call_args.kwargs["messages"]))
+
+    @unittest.skipUnless(find_spec("streamlit"), "requires web extra")
+    def test_web_run_details(self):
+        from streamlit.testing.v1 import AppTest
+
+        client = MagicMock()
+        create = client.chat.completions.create
+        create.side_effect = [
+            response(
+                ["search_knowledge", "search_rtl"],
+                {"prompt_tokens": 60, "completion_tokens": 10, "total_tokens": 70},
+            ),
+            response(
+                usage={
+                    "prompt_tokens": 114,
+                    "completion_tokens": 20,
+                    "total_tokens": 134,
+                }
+            ),
+            response(),
+        ]
+        app = AppTest.from_file(
+            str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10
+        )
+        with (
+            patch("verilog_tutor.__main__.OpenAI", return_value=client),
+            patch.dict(
+                os.environ, LLM_API_KEY="offline", TUTOR_RAG_TOKEN_BUDGET="2000"
+            ),
+        ):
+            app.run()
+            app.chat_input[0].set_value("0").run()
+            app.chat_input[0].set_value("1").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(create.call_count, 3)
+        self.assertIn("2 次模型请求 · 2 次工具调用 · 204 Token", app.expander[0].label)
+        self.assertIn("未调用工具 · Token 未返回", app.expander[1].label)
+        self.assertEqual([m.value for m in app.metric], ["174", "30", "204"])
+        self.assertTrue(any("检索词 · reset" in t.value for t in app.text))
+        self.assertTrue(any("posedge clk" in c.value for c in app.code))
 
     def test_zero_and_invalid_budget(self):
         os.environ["TUTOR_RAG_TOKEN_BUDGET"] = "0"

@@ -24,6 +24,12 @@ class Session:
     history: list = field(default_factory=list)
     versions: list[str] = field(default_factory=list)
     current: int = 0
+    runs: list[list[dict] | None] = field(default_factory=list)
+
+    def __post_init__(self):
+        # Older sessions saved only the question and answer.
+        if not isinstance(self.runs, list) or len(self.runs) != len(self.history):
+            self.runs = [None] * len(self.history)
 
     @property
     def path(self) -> Path:
@@ -60,7 +66,7 @@ class Session:
                 and 0 <= current <= len(versions)
             ):
                 raise ValueError
-            return cls(name, history, versions, current)
+            return cls(name, history, versions, current, data.get("runs", []))
         except FileNotFoundError:
             return session
         except (KeyError, ValueError, OSError, TypeError) as exc:
@@ -70,7 +76,7 @@ class Session:
     def code(self) -> str:
         return self.versions[self.current - 1] if self.current else ""
 
-    def _update(self, history, versions, current):
+    def _update(self, history, versions, current, runs):
         if self.name:
             path = self.path
             tmp = None
@@ -81,7 +87,12 @@ class Session:
                 ) as f:
                     tmp = Path(f.name)
                     json.dump(
-                        {"history": history, "versions": versions, "current": current},
+                        {
+                            "history": history,
+                            "versions": versions,
+                            "current": current,
+                            "runs": runs,
+                        },
                         f,
                         ensure_ascii=False,
                     )
@@ -94,20 +105,26 @@ class Session:
                 if tmp:
                     tmp.unlink(missing_ok=True)
         self.history, self.versions, self.current = history, versions, current
+        self.runs = runs
 
-    def remember(self, request: str, answer: str):
+    def remember(self, request: str, answer: str, steps: list[dict] | None = None):
         versions, current = self.versions, self.current
         if is_module(answer) and answer != self.code:
             versions = [*versions, answer]
             current = len(versions)
-        self._update([*self.history[-5:], [request, answer]], versions, current)
+        self._update(
+            [*self.history[-5:], [request, answer]],
+            versions,
+            current,
+            [*self.runs[-5:], steps],
+        )
 
     def use(self, number: int):
         if not 1 <= number <= len(self.versions):
             raise SessionError("未找到这个代码版本。")
         if number != self.current:
             # Drop stale instructions from the other branch, retain every snapshot.
-            self._update([], self.versions, number)
+            self._update([], self.versions, number, [])
 
     def clear(self):
-        self._update([], [], 0)
+        self._update([], [], 0, [])
