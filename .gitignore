@@ -13,3 +13,4 @@ models/
 *.jsonl
 *.onnx*
 !verilog_tutor/cards/*.jsonl
+.streamlit/secrets.toml
