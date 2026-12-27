@@ -1,14 +1,12 @@
 """Terminal front end. Keep diagnostics off stdout for shell redirection."""
 
 import argparse
-import math
-import os
 import sys
 
-from dotenv import load_dotenv
 from openai import OpenAI, OpenAIError
 
 from .agent import TurnError, Tutor
+from .config import model_config
 from .session import Session, SessionError
 
 
@@ -17,23 +15,8 @@ def log(message: str) -> None:
 
 
 def build_tutor(trace: bool, session: Session | None = None) -> Tutor:
-    load_dotenv(".env")
-    key = os.getenv("LLM_API_KEY", "").strip()
-    if not key:
-        raise TurnError("请在环境变量或当前目录的 .env 中配置 LLM_API_KEY。")
-    try:
-        timeout = float(os.getenv("LLM_TIMEOUT", "60"))
-    except ValueError:
-        timeout = 0
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise TurnError("LLM_TIMEOUT 应为正数，单位为秒。")
-    client = OpenAI(
-        api_key=key,
-        base_url=os.getenv("LLM_BASE_URL") or "https://api.deepseek.com",
-        timeout=timeout,
-        max_retries=0,
-    )
-    model = os.getenv("LLM_MODEL_ID") or "deepseek-flash"
+    options, model = model_config()
+    client = OpenAI(**options)
     return Tutor(client, model, log if trace else None, session=session)
 
 

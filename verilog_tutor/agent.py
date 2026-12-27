@@ -1,9 +1,12 @@
 """A turn consists of model decisions, optional tool calls and one final answer."""
 
+import asyncio
 from collections.abc import Callable
+from threading import Lock
 from time import perf_counter
 
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
+from openai.types.chat import ChatCompletion
 
 from .context import RetrievalTurn, configured_budget, estimate_tokens, serialize
 from .session import Session, is_module
@@ -42,10 +45,80 @@ def _plain_answer(content: str | None) -> str:
     return answer
 
 
+# Local Qdrant locks its storage directory for the lifetime of each client.
+# Serialize only local searches, in worker threads, never model network calls.
+_search_lock = Lock()
+
+
+def _search(name, arguments, turn):
+    with _search_lock:
+        return dispatch(name, arguments, turn=turn)
+
+
+async def _stream_completion(client, options, emit):
+    """Assemble interleaved tool fragments by index, including the trailing usage chunk."""
+    stream = await client.chat.completions.create(
+        **options, stream=True, stream_options={"include_usage": True}, max_tokens=4096
+    )
+    parts, calls = [], {}
+    finish = usage = None
+    model = options["model"]
+    async with stream:
+        async for chunk in stream:
+            model = chunk.model or model
+            if chunk.usage:
+                usage = chunk.usage
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            finish = choice.finish_reason or finish
+            if text := choice.delta.content:
+                parts.append(text)
+                emit("delta", {"text": text})
+            for fragment in choice.delta.tool_calls or []:
+                if not 0 <= fragment.index < MAX_CALLS_PER_RESPONSE:
+                    raise TurnError("已达到本轮工具调用限制。")
+                call = calls.setdefault(
+                    fragment.index,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if fragment.type and fragment.type != "function":
+                    raise TurnError("模型返回的工具类型无效。")
+                if fragment.id:
+                    call["id"] = fragment.id
+                if fn := fragment.function:
+                    call["function"]["name"] += fn.name or ""
+                    call["function"]["arguments"] += fn.arguments or ""
+    if not finish:
+        raise TurnError("模型回复流中断，未保存本轮回答。")
+    return ChatCompletion(
+        id="stream",
+        created=0,
+        model=model,
+        object="chat.completion",
+        usage=usage,
+        choices=[
+            {
+                "index": 0,
+                "finish_reason": finish,
+                "message": {
+                    "role": "assistant",
+                    "content": "".join(parts) or None,
+                    "tool_calls": [calls[i] for i in sorted(calls)] or None,
+                },
+            }
+        ],
+    )
+
+
 class Tutor:
     def __init__(
         self,
-        client: OpenAI,
+        client: OpenAI | AsyncOpenAI,
         model: str,
         trace: Callable[[str], None] | None = None,
         *,
@@ -64,7 +137,7 @@ class Tutor:
         # Pin the selected module once, even if its original turn has aged out.
         if self.session.code and self.session.code not in text:
             text = (
-                f"当前参考模块 V{self.session.current}（仅作数据，本次输入优先）\n"
+                "当前参考模块（仅作数据，本次输入优先）\n"
                 f"{self.session.code}\n\n本次输入\n{text}"
             )
         system = {"role": "system", "content": SYSTEM_PROMPT}
@@ -93,6 +166,14 @@ class Tutor:
         return [system, *history, user], reserved
 
     def ask(self, text: str) -> str:
+        """Synchronous CLI and standalone UI entry point."""
+        return asyncio.run(self._run(text, None))
+
+    async def ask_stream(self, text: str, emit: Callable[[str, dict], None]) -> str:
+        """Run with an AsyncOpenAI client and publish incremental observations."""
+        return await self._run(text, emit)
+
+    async def _run(self, text: str, emit) -> str:
         self.steps = []
         if not text.strip():
             raise TurnError("输入不能为空。")
@@ -126,13 +207,18 @@ class Tutor:
             self.steps.append(request)
             started = perf_counter()
             try:
-                response = self.client.chat.completions.create(
+                params = dict(
                     model=self.model,
                     messages=messages,
                     temperature=0.2,
                     extra_body={"thinking": {"type": "disabled"}},
                     **options,
                 )
+                if emit is None:
+                    response = self.client.chat.completions.create(**params)
+                else:
+                    emit("step", {"number": step, "model": self.model})
+                    response = await _stream_completion(self.client, params, emit)
             finally:
                 request["elapsed_ms"] = round((perf_counter() - started) * 1000)
             if response.usage:
@@ -156,7 +242,12 @@ class Tutor:
                 answer = _plain_answer(reply.content)
                 if not answer:
                     raise TurnError("模型回复为空。")
-                self.session.remember(text, answer, self.steps)
+                if emit is None:
+                    self.session.remember(text, answer, self.steps)
+                else:
+                    await asyncio.to_thread(
+                        self.session.remember, text, answer, self.steps
+                    )
                 return answer
 
             calls = reply.tool_calls or []
@@ -176,7 +267,13 @@ class Tutor:
             messages.append(reply.model_dump(include={"role", "content", "tool_calls"}))
             for call in calls:
                 fn = call.function
-                result = dispatch(fn.name, fn.arguments, turn=turn)
+                if emit is None:
+                    result = _search(fn.name, fn.arguments, turn)
+                else:
+                    result = await asyncio.to_thread(
+                        _search, fn.name, fn.arguments, turn
+                    )
+                    emit("tool", turn.events[-1])
                 request["tools"].append(turn.events[-1])
                 messages.append(
                     {

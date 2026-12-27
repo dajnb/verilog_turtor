@@ -178,7 +178,10 @@ class CardContextTests(unittest.TestCase):
         with (
             patch("verilog_tutor.__main__.OpenAI", return_value=client),
             patch.dict(
-                os.environ, LLM_API_KEY="offline", TUTOR_RAG_TOKEN_BUDGET="2000"
+                os.environ,
+                TUTOR_API_URL="",
+                LLM_API_KEY="offline",
+                TUTOR_RAG_TOKEN_BUDGET="2000",
             ),
         ):
             app.run()

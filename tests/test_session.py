@@ -131,7 +131,7 @@ class SessionTests(unittest.TestCase):
         client.chat.completions.create.side_effect = [reply(FIRST), reply(SECOND)]
         with (
             patch("verilog_tutor.__main__.OpenAI", return_value=client),
-            patch.dict("os.environ", LLM_API_KEY="offline"),
+            patch.dict("os.environ", TUTOR_API_URL="", LLM_API_KEY="offline"),
         ):
             app.chat_input[0].set_value("0").run()
             app.chat_input[0].set_value("1").run()

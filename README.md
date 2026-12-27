@@ -1,6 +1,6 @@
 # Verilog Tutor · 课堂助手
 
-支持单页界面和命令行，共用 Python 手写的 Agent Loop。模型沿用 DeepSeek 的 `deepseek-flash`，通过 OpenAI 兼容接口进行 Function Calling。
+支持单页界面、命令行和可选的 FastAPI 异步服务，共用 Python 手写的 Agent Loop。模型沿用 DeepSeek 的 `deepseek-flash`，通过 OpenAI 兼容接口进行 Function Calling。
 
 - 生成、修改代码时，默认要求模型只给出 Verilog 源码。可以继续追问，或粘贴多行代码让它解释。
 - 默认开启临时会话。需要跨次继续学习时，可以用会话名保存最近 6 轮问答和完整模块版本。
@@ -20,6 +20,58 @@ cp -n .env.example .env
 ```
 
 模型对话需要在本地 `.env` 中填入 `LLM_API_KEY`，也可以设置同名环境变量。已有环境变量优先。默认接口为 `https://api.deepseek.com`，单次请求超时为 60 秒。不要提交密钥。
+
+### 异步服务与实时网页
+
+在项目根目录执行。两个终端都需要激活同一个虚拟环境，先配置模型密钥。用本机地址运行，保持单个 Uvicorn worker。
+
+**终端一** 启动 [FastAPI 服务](verilog_tutor/api.py)。
+
+```bash
+python -m pip install -e '.[api,web]'
+python -m uvicorn verilog_tutor.api:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+**终端二** 启动 [网页](app.py) 并启用 [SSE 客户端](verilog_tutor/web_client.py)。
+
+```bash
+TUTOR_API_URL=http://127.0.0.1:8000 python -m streamlit run app.py
+```
+
+打开 `http://127.0.0.1:8501`，接口文档在 `http://127.0.0.1:8000/docs`。原来的本地混合检索需要在 API 环境中另装 `.[rag]` 并准备索引。若不配置 `TUTOR_API_URL`，网页直接运行本地同步模式。
+
+#### 一轮请求
+
+1. 网页为每次新提问生成一个随机 UUIDv4，把原文、最近最多 6 轮问答和当前代码随请求一起发送。命名会话及代码版本仍由网页管理，API 不接收本地会话文件路径。
+2. FastAPI 用 Pydantic 校验参数，单事件循环内先查重再登记。新请求返回 202。同一 ID 和同一内容在保留期内重发返回 200，复用运行中或已结束的任务，包括失败结果。相同 ID 的内容变更返回 409。主动重新提问须使用新 ID。
+3. 后台任务经 `asyncio.Semaphore` 排队，共享 `AsyncOpenAI` 客户端，各自持有独立的对话上下文和工具预算。模型请求开启流式输出，每次最多 4096 个输出 Token。按序号合并工具参数片段，完整后查库。阻塞的检索操作交给工作线程，串行访问本地索引以避免 Qdrant 目录锁冲突。
+4. 网页通过 SSE 获取排队、执行、工具、文本增量和终态事件。每次模型调用从新的 `step` 开始，`delta` 仅供预览。以 `done` 中的最终答案及步骤为准。失败时收到 `error`，截断和半轮输出不写入网页历史。
+5. 断开 SSE 不会取消后台任务。网页在当前浏览器会话仍保留任务信息时可点击「恢复接收」，从头回放同一任务并重建预览。独立客户端也可通过 `Last-Event-ID` 请求从指定序号之后续传。任务过期后查询返回 404。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/api/v1/turns` | 必填 `request_id`、`text`，可选 `history`（问答对列表）、`code` |
+| GET | `/api/v1/turns/{request_id}` | 状态为 `queued`、`running`、`succeeded` 或 `failed`，结束后包含结果和执行记录 |
+| GET | `/api/v1/turns/{request_id}/events` | SSE 事件依次编号，空闲时每 15 秒发送心跳 |
+
+直接用 curl 运行一次会调用已配置的模型。保持 ID 和请求体不变再次执行 POST 可验证幂等。若想重新生成，请重新赋值 `id`。
+
+```bash
+id=$(python -c 'import uuid; print(uuid.uuid4())')
+base=http://127.0.0.1:8000/api/v1/turns
+curl -sS "$base" -H 'Content-Type: application/json'   -d "{\"request_id\":\"$id\",\"text\":\"用一句话解释非阻塞赋值\"}"
+curl -N "$base/$id/events"
+curl -sS "$base/$id"
+```
+
+| 环境变量 | 默认值 | 作用 |
+| --- | ---: | --- |
+| `TUTOR_MAX_CONCURRENT` | 4 | 同时执行的完整对话轮数，其余排队 |
+| `TUTOR_MAX_TASKS` | 256 | 等待、运行和保留中的任务总上限，满时拒绝新任务并返回 503 |
+| `TUTOR_RESULT_TTL` | 600 | 终态结果与事件内存保留秒数 |
+| `TUTOR_TURN_TIMEOUT` | 300 | 一轮总时限，单位为秒，含排队和所有模型请求 |
+
+服务仅供可信本机使用，未实现用户鉴权。获得请求 ID 的人可查看对应回答和工具记录，请保护任务 URL。任务与幂等记录仅存于当前进程，重启或过期后相同 ID 可以重新执行。不要开启多 worker 或自动重载来运行长任务。模型端已发生的计费不会因超时或断线而撤销。
 
 ### 单页界面（可选）
 
@@ -174,4 +226,4 @@ TUTOR_RAG_TOKEN_BUDGET=250 verilog-tutor-rag search knowledge "NBA" --mode spars
 python -m unittest discover -s tests -v
 ```
 
-测试使用内置数据及模拟向量，无需外部资料、模型权重或密钥。安装 `rag` 扩展后还会检查临时 Qdrant 集合、重复初始化和过期索引。
+安装 `.[api,web]` 可同时运行异步接口、重复提交、并发上限、SSE 续传和网页恢复测试。未安装的可选组件会跳过对应测试。测试使用内置数据及模拟向量，无需外部资料、模型权重或密钥。安装 `rag` 扩展后还会检查临时 Qdrant 集合、重复初始化和过期索引。
